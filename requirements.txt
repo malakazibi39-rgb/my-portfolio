@@ -1,4 +1,4 @@
-
 fastapi
 pydantic[email]
 uvicorn
+psycopg[binary]
