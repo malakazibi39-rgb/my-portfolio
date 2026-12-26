@@ -1,10 +1,11 @@
 
-import json
 import os
 import secrets
-from datetime import datetime
-from pathlib import Path
+from datetime import datetime, timezone
 from typing import Literal
+
+import psycopg
+from psycopg.rows import dict_row
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,15 +13,15 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, EmailStr, Field
 
 
-# Admin credentials from environment variables
+# Environment variables
+DATABASE_URL = os.getenv("DATABASE_URL", "")
 ADMIN_USER = os.getenv("ADMIN_USER", "")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 
-# Temporary local storage
-FILE = Path(__file__).parent / "messages.json"
 
 app = FastAPI()
 security = HTTPBasic()
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -30,19 +31,38 @@ app.add_middleware(
 )
 
 
-def load():
-    if FILE.exists():
-        return json.loads(FILE.read_text(encoding="utf-8"))
-    return []
+# Database connection
+def get_db():
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is not configured")
 
-
-def save(messages):
-    FILE.write_text(
-        json.dumps(messages, ensure_ascii=False, indent=2),
-        encoding="utf-8"
+    return psycopg.connect(
+        DATABASE_URL,
+        row_factory=dict_row
     )
 
 
+# Create database table
+@app.on_event("startup")
+def startup():
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL environment variable is missing")
+
+    with get_db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                date TEXT NOT NULL,
+                name VARCHAR(100) NOT NULL,
+                email TEXT NOT NULL,
+                plan TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'new',
+                message TEXT NOT NULL
+            )
+        """)
+
+
+# Admin authentication
 def check_admin(
     credentials: HTTPBasicCredentials = Depends(security)
 ):
@@ -57,10 +77,12 @@ def check_admin(
     if not (ok_user and ok_pass):
         raise HTTPException(
             status_code=401,
-            detail="Wrong login"
+            detail="Wrong login",
+            headers={"WWW-Authenticate": "Basic"}
         )
 
 
+# Request models
 class Message(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     email: EmailStr
@@ -81,70 +103,113 @@ class StatusUpdate(BaseModel):
     status: Literal["new", "in progress", "done"]
 
 
+# Receive a new message
 @app.post("/api/messages")
 def receive_message(m: Message):
-    messages = load()
+    message_id = secrets.token_hex(8)
 
-    messages.append({
-        "id": secrets.token_hex(8),
-        "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "name": m.name,
-        "email": m.email,
-        "plan": m.plan,
-        "status": "new",
-        "message": m.message,
-    })
+    date = datetime.now(timezone.utc).strftime(
+        "%Y-%m-%d %H:%M"
+    )
 
-    save(messages)
+    try:
+        with get_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO messages
+                (id, date, name, email, plan, status, message)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    message_id,
+                    date,
+                    m.name,
+                    str(m.email),
+                    m.plan,
+                    "new",
+                    m.message
+                )
+            )
 
-    print("New", m.plan, "from", m.name, m.email)
+    except Exception as e:
+        print("Database error:", str(e))
+        raise HTTPException(
+            status_code=500,
+            detail="Could not save message"
+        )
+
+    print("New message from:", m.name)
 
     return {"ok": True}
 
 
+# Get all messages (Admin only)
 @app.get(
     "/api/messages",
     dependencies=[Depends(check_admin)]
 )
 def list_messages():
-    return list(reversed(load()))
+    with get_db() as conn:
+        messages = conn.execute(
+            """
+            SELECT * FROM messages
+            ORDER BY date DESC
+            """
+        ).fetchall()
+
+    return messages
 
 
+# Update message status (Admin only)
 @app.patch(
     "/api/messages/{message_id}",
     dependencies=[Depends(check_admin)]
 )
-def update_status(message_id: str, u: StatusUpdate):
-    messages = load()
+def update_status(
+    message_id: str,
+    u: StatusUpdate
+):
+    with get_db() as conn:
+        updated = conn.execute(
+            """
+            UPDATE messages
+            SET status = %s
+            WHERE id = %s
+            RETURNING *
+            """,
+            (u.status, message_id)
+        ).fetchone()
 
-    for m in messages:
-        if m["id"] == message_id:
-            m["status"] = u.status
-            save(messages)
-            return m
-
-    raise HTTPException(
-        status_code=404,
-        detail="Not found"
-    )
-
-
-@app.delete(
-    "/api/messages/{message_id}",
-    dependencies=[Depends(check_admin)]
-)
-def delete_message(message_id: str):
-    messages = load()
-    updated_messages = [
-        m for m in messages if m["id"] != message_id
-    ]
-
-    if len(messages) == len(updated_messages):
+    if not updated:
         raise HTTPException(
             status_code=404,
             detail="Not found"
         )
 
-    save(updated_messages)
+    return updated
+
+
+# Delete a message (Admin only)
+@app.delete(
+    "/api/messages/{message_id}",
+    dependencies=[Depends(check_admin)]
+)
+def delete_message(message_id: str):
+    with get_db() as conn:
+        deleted = conn.execute(
+            """
+            DELETE FROM messages
+            WHERE id = %s
+            RETURNING id
+            """,
+            (message_id,)
+        ).fetchone()
+
+    if not deleted:
+        raise HTTPException(
+            status_code=404,
+            detail="Not found"
+        )
 
     return {"ok": True}
+
